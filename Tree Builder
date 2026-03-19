@@ -1,0 +1,123 @@
+#Install BiocManager if not already installed
+if (!requireNamespace("BiocManager", quietly = TRUE))
+  install.packages("BiocManager")
+
+# Use BiocManager to install Bioconductor packages
+BiocManager::install(c("Biostrings", "msa", "DECIPHER"))
+
+# Use install.packages for CRAN packages
+install.packages(c("ape", "phangorn", "parallel"))
+
+#Load required packages
+library(Biostrings)    # For reading sequences and working with DNAStringSet
+library(msa)           # For multiple sequence alignment
+library(ape)           # For phylogenetics: trees, distance matrices, write.dna, etc.
+library(phangorn)      # For model optimization, ML trees, bootstrap
+library(DECIPHER)      # I don't think this is used in this pipeline - you can probably omit, but good alternative package
+library(parallel)     # For makeCluster() -- needed if you are using a windows OS and want to use multiple CPU cores
+
+
+
+# Base R — load FASTA file name
+fasta_file <- "ITS.fasta"
+
+# Read sequences from FASTA — Biostrings
+sequences <- readDNAStringSet(fasta_file)
+
+# Perform multiple sequence alignment using MUSCLE — msa
+# This one takes a while...
+alignment <- msa(sequences, method = "Muscle")
+
+
+# Convert alignment to DNAStringSet for trimming — Biostrings
+alignment_DNAStringSet <- DNAStringSet(alignment)
+
+
+# --------------------------------------------------------
+# --- Manual trimming to remove columns with >50% gaps ---
+# --------------------------------------------------------
+
+
+# Convert alignment to matrix — Biostrings
+alignment_mat <- as.matrix(alignment_DNAStringSet)
+
+# Calculate gap frequency per column — base R + logical indexing
+gap_freq <- colMeans(alignment_mat == "-")
+
+# Identify columns with ≤ 50% gaps — base R
+keep_cols <- which(gap_freq <= 0.5)
+
+# Subset matrix to keep only those columns — base R
+trimmed_mat <- alignment_mat[, keep_cols]
+
+# Convert trimmed matrix back to DNAStringSet — Biostrings + base R
+trimmed_alignment <- DNAStringSet(apply(trimmed_mat, 1, paste0, collapse = ""))
+names(trimmed_alignment) <- names(alignment_DNAStringSet)  # Keep sequence names
+
+# --------------------------------------------------------
+# --- Phylogenetic analysis ---
+# --------------------------------------------------------
+
+# Convert trimmed alignment to DNAbin for downstream analysis — ape
+trimmed_DNAbin <- as.DNAbin(trimmed_alignment)
+
+# Optional: write trimmed alignment to file — ape 
+#You may want to view this in an alignment viewer program such as Mesquete
+write.dna(trimmed_DNAbin, file = "trimmed_aligned_sequences.fasta", format = "fasta")
+
+# Prepare for phylogenetics (ML) — phangorn
+alignment_matrix <- as.matrix(trimmed_alignment) # Biostrings
+alignment_phydat <- phyDat(alignment_matrix, type = "DNA") # phangorn
+
+# Compute distance matrix (K80 model) — ape
+dist_matrix <- dist.dna(trimmed_DNAbin, model = "K80")
+
+# Build NJ tree — ape
+tree_nj <- nj(dist_matrix)
+
+# Plot NJ tree — ape
+plot(tree_nj, main = "Neighbor-Joining Tree", cex = 0.8)
+
+# Start ML analysis using NJ tree and ML distances — phangorn
+tree_start <- nj(dist.ml(alignment_phydat))
+
+# Create initial ML model fit — phangorn
+fit <- pml(tree_start, data = alignment_phydat)
+
+# Optimize ML model — phangorn 
+#(This takes time...)
+fit_opt <- optim.pml(fit, model = "GTR", optGamma = TRUE, optInv = TRUE, rearrangement = "stochastic")
+
+# Plot optimized ML tree — ape (for base plotting)
+plot(fit_opt$tree, main = "Maximum Likelihood Tree", cex = 0.4)
+
+#-------------------------------------------------------
+#Trying to utilize multiple cores on my Windows PC for bootstrapping - there are different methods for Apple/Linux machines
+#-------------------------------------------------------
+detectCores()
+# Create a PSOCK cluster with 4 cores (adjust this to match your CPU)
+cl <- makeCluster(4, type = "PSOCK")
+
+# Let phangorn know to use this cluster
+clusterEvalQ(cl, {
+  library(phangorn)
+})
+
+# Export necessary variables/data to each cluster worker
+clusterExport(cl, varlist = c("fit_opt"))
+
+# Run parallel bootstrapping (1000 replicates) — phangorn
+bs <- bootstrap.pml(fit_opt, bs = 1000, optNni = TRUE, cluster = cl)
+
+# Stop cluster when done
+stopCluster(cl)
+
+# Plot ML tree with bootstrap values — phangorn + ape
+plotBS(fit_opt$tree, bs, p = 50, main = "ML Tree with Bootstrap Support",cex = 0.4)
+
+# Save tree to file — ape
+write.tree(fit_opt$tree, file = "phylogeny_tree.nwk")
+
+
+
+
